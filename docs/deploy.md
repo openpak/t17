@@ -32,3 +32,9 @@ writing pending entries through when it returns.
 core (`ACCOUNT_GRPC_ADDR`, `ACCOUNT_INTERNAL_KEY`), so call it before the core finalises the deletion. Erased: the `t17_accounts`
 row and the in-memory display name, storage slots, session membership, invites and connection of that player. Kept: nothing per
 player (the session clock stores no ids). Idempotent; answers `{"service":"t17","rows":N}`.
+
+## Process termination
+
+Send `SIGTERM` or `SIGINT` and allow at least ten seconds before forcing a stop.
+Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+Check the service logs before retrying interrupted writes.

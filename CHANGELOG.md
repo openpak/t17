@@ -8,6 +8,10 @@
 > reinstall them, or select them for current work. Use Harbor's README and
 > current handoff for builds and testing; old results do not establish Harbor parity.
 
+## v0.14.2 — 2026-12-14
+
+- Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.
+
 ## v0.14.0 — 2026-11-04
 - Player storage blobs (`/storage/put|get|delete`) and pending session invites move from memory to Postgres (`t17_storage`, `t17_invites`, same `T17_DATABASE_URL`); a restart loses neither. Before the database is reachable they fall back to memory and are flushed into Postgres on connect. Sessions stay live. Account erasure deletes the account's slots and invites in Postgres. Restart test in `cmd/t17d/durable_test.go`. (openpak/prds#85)
 

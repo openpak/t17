@@ -49,28 +49,35 @@ func envOr(k, def string) string {
 }
 
 func main() {
+	listeners := newHTTPGroup()
+	defer listeners.stop()
 	flag.Parse()
 	s := &server{self: *selfHost, keys: newKeyCache(*jwksURL, *jwksHost)}
-	ctx := context.Background()
-	sess := emit.NewSessions(emit.FromEnv("t17"), sessionMetric, 0)
+	ctx := listeners.ctx
+	rw := emit.FromEnv("t17")
+	sess := emit.NewSessions(rw, sessionMetric, 0)
 	s.startStore(ctx, os.Getenv("T17_DATABASE_URL"), sess)
 	s.runSessions(ctx, sess, 20*time.Second)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.route)
-	go func() {
+	{
 		h := http.NewServeMux()
 		s.setupErase(h)
 		h.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, 200, map[string]any{"status": "ok"})
 		})
 		log.Printf("[t17] health on %s", *healthAddr)
-		log.Fatal((&http.Server{Addr: *healthAddr, Handler: h, ErrorLog: redact.ErrorLog()}).ListenAndServe())
-	}()
+		listeners.listen(&http.Server{Addr: *healthAddr, Handler: h, ErrorLog: redact.ErrorLog()})
+	}
 
 	log.Printf("[t17] serving %s on %s (directory -> game.%s / xplay.%s)",
 		s.self, *addr, s.self, s.self)
-	log.Fatal((&http.Server{Addr: *addr, Handler: httplog.Middleware(mux), ErrorLog: redact.ErrorLog()}).ListenAndServe())
+	listeners.listen(&http.Server{Addr: *addr, Handler: httplog.Middleware(mux), ErrorLog: redact.ErrorLog()})
+	listeners.wait()
+	flush, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	rw.Close(flush)
 }
 
 type server struct {
