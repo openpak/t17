@@ -13,6 +13,9 @@ package main
 type route struct {
 	// body returns the response body for a request, given the request's own body.
 	body func(in map[string]any, c *client) map[string]any
+	// handle returns both a status code and a response body when a route can reject requests.
+	// When non-nil it takes precedence over body and status.
+	handle func(in map[string]any, c *client) (int, map[string]any)
 	// status overrides the 200 a route answers with. The client maps statuses to its own error
 	// codes -- 400 to 8, 403 to 7, 404 to 5 -- and some handlers treat one of those as a normal
 	// outcome rather than a failure.
@@ -102,14 +105,14 @@ var routes = map[string]route{
 	}},
 
 	// The game's own messages to other players, carried without being read.
-	"/messaging/send": {body: func(in map[string]any, c *client) map[string]any {
+	"/messaging/send": {handle: func(in map[string]any, c *client) (int, map[string]any) {
 		return c.relay(in)
 	}},
 
 	// An update is echoed to the other members as message 2000, or they never learn the chunk the
 	// host filled in — which is where the Photon region and session name live.
-	"/sessions/update": {body: func(in map[string]any, c *client) map[string]any {
-		return map[string]any{"session": c.updateSession(in)}
+	"/sessions/update": {handle: func(in map[string]any, c *client) (int, map[string]any) {
+		return c.updateSession(in)
 	}},
 
 	// The invite is recorded against the invitee and pushed to them as message 2007
@@ -122,20 +125,20 @@ var routes = map[string]route{
 	// Accepting puts the player in the stored session and tells everyone already in it (2005
 	// PlayerJoined), plus the inviter (2010 InviteAccepted). The response carries the session with
 	// both players, which is what InternalResponse_SessionsAcceptInvite requires.
-	"/sessions/accept-invite": {body: func(in map[string]any, c *client) map[string]any {
+	"/sessions/accept-invite": {handle: func(in map[string]any, c *client) (int, map[string]any) {
 		return c.acceptInvite(in)
 	}},
 
 	"/sessions/leave": {body: func(in map[string]any, c *client) map[string]any {
 		return c.leaveSession(in)
 	}},
-	"/sessions/close": {body: func(in map[string]any, c *client) map[string]any {
+	"/sessions/close": {handle: func(in map[string]any, c *client) (int, map[string]any) {
 		return c.closeSession(in)
 	}},
 	"/sessions/reject-invite": {body: func(in map[string]any, c *client) map[string]any {
 		return c.rejectInvite(in)
 	}},
-	"/sessions/withdraw-invite": {body: func(in map[string]any, c *client) map[string]any {
+	"/sessions/withdraw-invite": {handle: func(in map[string]any, c *client) (int, map[string]any) {
 		return c.withdrawInvite(in)
 	}},
 	"/sessions/kick-player":     {body: empty},

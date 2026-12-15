@@ -2,6 +2,8 @@ package main
 
 import (
 	"log"
+	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -59,6 +61,65 @@ func (st *sessionStore) get(id string) *session {
 	defer st.mu.Unlock()
 
 	return st.byID[id]
+}
+
+func (st *sessionStore) ownerOf(id string) string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if s := st.byID[id]; s != nil {
+		return s.Owner
+	}
+
+	return ""
+}
+
+func (st *sessionStore) playersIfMember(id, player string) ([]string, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	s := st.byID[id]
+	if s == nil {
+		return nil, false
+	}
+	for _, p := range s.Players {
+		if p == player {
+			return append([]string(nil), s.Players...), true
+		}
+	}
+
+	return nil, false
+}
+
+func (st *sessionStore) updateOwned(id, actor string, fn func(*session)) (*session, int) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	s := st.byID[id]
+	if s == nil {
+		return nil, http.StatusNotFound
+	}
+	if s.Owner != actor {
+		return nil, http.StatusForbidden
+	}
+	fn(s)
+	cp := *s
+	cp.Players = append([]string(nil), s.Players...)
+
+	return &cp, http.StatusOK
+}
+
+func (st *sessionStore) closeOwned(id, actor string) ([]string, int) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	s := st.byID[id]
+	if s == nil {
+		return nil, http.StatusNotFound
+	}
+	if s.Owner != actor {
+		return nil, http.StatusForbidden
+	}
+	players := append([]string(nil), s.Players...)
+	delete(st.byID, id)
+
+	return players, http.StatusOK
 }
 
 // join adds a player and reports the members who were already there, so they can be told.
@@ -136,6 +197,28 @@ func (st *sessionStore) takeInvite(invitee, sessionID string) (invite, bool) {
 	}
 
 	return invite{}, false
+}
+
+func (st *sessionStore) takeInviteAuthorized(invitee, sessionID, actor string) (invite, int) {
+	if pool := st.dbPool(); pool != nil {
+		return st.dbTakeInviteAuthorized(pool, invitee, sessionID, actor)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	list := st.invites[invitee]
+	for i, in := range list {
+		if in.SessionID == sessionID || sessionID == "" {
+			s := st.byID[in.SessionID]
+			if in.Inviter != actor && (s == nil || s.Owner != actor) {
+				return invite{}, http.StatusForbidden
+			}
+			st.invites[invitee] = append(list[:i:i], list[i+1:]...)
+
+			return in, http.StatusOK
+		}
+	}
+
+	return invite{}, http.StatusNotFound
 }
 
 func (st *sessionStore) invitesFor(invitee string) []invite {
@@ -217,8 +300,13 @@ func (s *server) pushAll(players []string, except, from string, messageType int,
 // (everyone in it), less anyone in `exclude`. What goes out keeps the sender's own messageSystemId,
 // messageType and messageProtocolVersion, and `message` exactly as it came: the client's parser
 // (0x694180) hands a message for a system it does not own to the game as a STRING.
-func (c *client) relay(in map[string]any) map[string]any {
+func (c *client) relay(in map[string]any) (int, map[string]any) {
 	from := c.playerID()
+	if sysID, _ := in["messageSystemId"].(string); strings.EqualFold(strings.TrimSpace(sysID), sessionSystemID) {
+		log.Printf("[t17] relay: %s rejected spoofed %s frame", redact.Tag(from), sessionSystemID)
+
+		return http.StatusForbidden, map[string]any{}
+	}
 	to, _ := in["to"].(map[string]any)
 
 	var targets []string
@@ -233,9 +321,13 @@ func (c *client) relay(in map[string]any) map[string]any {
 		}
 	}
 	if id, _ := to["sessionId"].(string); id != "" {
-		if s := c.s.sessions.get(id); s != nil {
-			targets = append(targets, s.Players...)
+		players, ok := c.s.sessions.playersIfMember(id, from)
+		if !ok {
+			log.Printf("[t17] relay: %s is not a member of session %s", redact.Tag(from), redact.Tag(id))
+
+			return http.StatusForbidden, map[string]any{}
 		}
+		targets = append(targets, players...)
 	}
 	skip := map[string]bool{from: true}
 	if ids, _ := to["exclude"].([]any); len(ids) > 0 {
@@ -271,5 +363,5 @@ func (c *client) relay(in map[string]any) map[string]any {
 		log.Printf("[t17] relay %v/%v to %s from %s", in["messageSystemId"], in["messageType"], redact.Tag(target), redact.Tag(from))
 	}
 
-	return map[string]any{}
+	return http.StatusOK, map[string]any{}
 }

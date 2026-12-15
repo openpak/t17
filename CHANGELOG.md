@@ -8,6 +8,12 @@
 > reinstall them, or select them for current work. Use Harbor's README and
 > current handoff for builds and testing; old results do not establish Harbor parity.
 
+## v0.14.3 — 2026-12-15
+
+- Enforce session ownership (`403 Forbidden` for non-owners) on `/sessions/update` and `/sessions/close`.
+- Enforce session membership on `/messaging/send` broadcasts to `to.sessionId` and reject client-spoofed `SESN` system frames.
+- Require an existing invite in `/sessions/accept-invite` and require the inviter or session owner in `/sessions/withdraw-invite`.
+
 ## v0.14.2 — 2026-12-14
 
 - Handle termination during service restarts. Allow active requests up to six seconds to finish. Long-lived connections can close at the deadline.

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/http"
 	"strings"
 	"time"
 
@@ -198,6 +199,38 @@ func (st *sessionStore) dbTakeInvite(pool *pgxpool.Pool, invitee, sessionID stri
 		return invite{}, false
 	}
 	return list[0], true
+}
+
+func (st *sessionStore) dbTakeInviteAuthorized(pool *pgxpool.Pool, invitee, sessionID, actor string) (invite, int) {
+	ctx, cancel := dbTimeout()
+	defer cancel()
+	var seq int64
+	var in invite
+	var pl []byte
+	err := pool.QueryRow(ctx, `SELECT seq, `+inviteCols+` FROM t17_invites WHERE invitee = $1 AND ($2 = '' OR session_id = $2) ORDER BY seq LIMIT 1`,
+		invitee, sessionID).Scan(&seq, &in.Invitee, &in.SessionID, &in.Inviter, &in.Type, &pl)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return invite{}, http.StatusNotFound
+	}
+	if err != nil {
+		log.Printf("[t17] ERROR invite lookup failed: %s", redact.Err(err))
+		return invite{}, http.StatusNotFound
+	}
+	if len(pl) > 0 {
+		_ = json.Unmarshal(pl, &in.Platforms)
+	}
+	if in.Inviter != actor && st.ownerOf(in.SessionID) != actor {
+		return invite{}, http.StatusForbidden
+	}
+	tag, err := pool.Exec(ctx, `DELETE FROM t17_invites WHERE seq = $1`, seq)
+	if err != nil {
+		log.Printf("[t17] ERROR invite withdraw failed: %s", redact.Err(err))
+		return invite{}, http.StatusNotFound
+	}
+	if tag.RowsAffected() == 0 {
+		return invite{}, http.StatusNotFound
+	}
+	return in, http.StatusOK
 }
 
 func (st *sessionStore) dbInvitesFor(pool *pgxpool.Pool, invitee string) []invite {

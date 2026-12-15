@@ -175,9 +175,20 @@ func (s *server) reply(frame []byte, token string) []byte {
 	body := map[string]any{}
 	status := 200
 	if r, ok := routes[in.Action]; ok {
-		body = r.body(in.Body, &client{s: s, token: token})
-		if r.status != 0 {
-			status = r.status
+		cl := &client{s: s, token: token}
+		if r.handle != nil {
+			status, body = r.handle(in.Body, cl)
+		} else {
+			body = r.body(in.Body, cl)
+			if r.status != 0 {
+				status = r.status
+			}
+		}
+		if status == 0 {
+			status = 200
+		}
+		if body == nil {
+			body = map[string]any{}
 		}
 	} else {
 		log.Printf("[t17] socket: no route for %s — answering 200 with an empty body", redact.Path(in.Action))

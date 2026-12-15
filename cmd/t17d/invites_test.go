@@ -104,7 +104,11 @@ func TestInviteReachesTheOtherPlayer(t *testing.T) {
 	}
 
 	// 3. accepting resolves to the same session, with both players
-	sess, _ := guest.acceptInvite(map[string]any{"sessionId": created})["session"].(map[string]any)
+	status, acceptBody := guest.acceptInvite(map[string]any{"sessionId": created})
+	if status != 200 {
+		t.Fatalf("accept-invite status = %d, want 200", status)
+	}
+	sess, _ := acceptBody["session"].(map[string]any)
 	if sess == nil {
 		t.Fatal("accept-invite returned no session")
 	}
@@ -151,10 +155,13 @@ func TestGameMessageIsRelayedVerbatim(t *testing.T) {
 	s.conns.add("guest2", guestConn)
 
 	const message = `{"m_t17SenderId":"guest2","m_sessionId":"s-host1-abc"}`
-	guest.relay(map[string]any{
+	status, _ := guest.relay(map[string]any{
 		"message": message, "messageProtocolVersion": "1.0.0", "messageSystemId": "XPSM",
 		"messageType": 1.0, "to": map[string]any{"globalPlayerId": "host1"},
 	})
+	if status != 200 {
+		t.Fatalf("relay status = %d, want 200", status)
+	}
 
 	got := frames(t, hostOut)
 	if len(got) != 1 || got[0]["action"] != "message" {
@@ -167,5 +174,197 @@ func TestGameMessageIsRelayedVerbatim(t *testing.T) {
 	}
 	if n := len(frames(t, guestOut)); n != 0 {
 		t.Errorf("the sender received %d frame(s) of its own message", n)
+	}
+}
+
+func callRoute(t *testing.T, s *server, tok, action string, reqBody map[string]any) (int, map[string]any) {
+	t.Helper()
+	frame, err := json.Marshal(map[string]any{
+		"action":  action,
+		"headers": map[string]any{"request-id": 1},
+		"body":    reqBody,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := s.reply(frame, tok)
+	if out == nil {
+		t.Fatalf("%s returned nil", action)
+	}
+	var env struct {
+		StatusCode int            `json:"statusCode"`
+		Body       map[string]any `json:"body"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		t.Fatalf("%s: %v (%s)", action, err, out)
+	}
+	return env.StatusCode, env.Body
+}
+
+func TestSessionOwnerEnforcementOnUpdateAndClose(t *testing.T) {
+	s := &server{}
+	hostTok := "t17-host1-x"
+	guestTok := "t17-guest2-y"
+	hostConn, hostOut := fakeConn()
+	guestConn, guestOut := fakeConn()
+	s.conns.add("host1", hostConn)
+	s.conns.add("guest2", guestConn)
+
+	_, createdBody := callRoute(t, s, hostTok, "/sessions/create", map[string]any{"type": "game", "maxPlayers": 4, "chunk": "orig"})
+	sid := createdBody["session"].(map[string]any)["id"].(string)
+
+	// Invite and join guest so guest is a session member but not the owner.
+	callRoute(t, s, hostTok, "/sessions/send-invite", map[string]any{"sessionId": sid, "inviteeId": "guest2"})
+	if st, _ := callRoute(t, s, guestTok, "/sessions/accept-invite", map[string]any{"sessionId": sid}); st != 200 {
+		t.Fatalf("guest accept-invite status = %d, want 200", st)
+	}
+	hostOut.Reset()
+	guestOut.Reset()
+
+	// Non-owner cannot update the session.
+	if st, _ := callRoute(t, s, guestTok, "/sessions/update", map[string]any{"sessionId": sid, "chunk": "hijacked"}); st != 403 {
+		t.Fatalf("non-owner update status = %d, want 403", st)
+	}
+	if got := s.sessions.get(sid); got == nil || got.Chunk != "orig" {
+		t.Fatalf("session mutated by non-owner: %+v", got)
+	}
+	if len(frames(t, hostOut)) != 0 {
+		t.Fatal("non-owner update pushed a frame to host")
+	}
+
+	// Owner can update the session.
+	if st, body := callRoute(t, s, hostTok, "/sessions/update", map[string]any{"sessionId": sid, "chunk": "updated"}); st != 200 {
+		t.Fatalf("owner update status = %d, want 200", st)
+	} else if body["session"].(map[string]any)["chunk"] != "updated" {
+		t.Fatalf("owner update response chunk = %v, want updated", body["session"])
+	}
+
+	// Non-owner cannot close the session.
+	if st, _ := callRoute(t, s, guestTok, "/sessions/close", map[string]any{"sessionId": sid}); st != 403 {
+		t.Fatalf("non-owner close status = %d, want 403", st)
+	}
+	if s.sessions.get(sid) == nil {
+		t.Fatal("non-owner closed the session")
+	}
+
+	// Owner can close the session.
+	if st, _ := callRoute(t, s, hostTok, "/sessions/close", map[string]any{"sessionId": sid}); st != 200 {
+		t.Fatalf("owner close status = %d, want 200", st)
+	}
+	if s.sessions.get(sid) != nil {
+		t.Fatal("owner close did not remove the session")
+	}
+}
+
+func TestRelayRequiresSessionMembershipAndBlocksSESNSpoofing(t *testing.T) {
+	s := &server{}
+	hostTok := "t17-host1-x"
+	memberTok := "t17-member2-y"
+	outsiderTok := "t17-outsider3-z"
+	hostConn, hostOut := fakeConn()
+	memberConn, memberOut := fakeConn()
+	s.conns.add("host1", hostConn)
+	s.conns.add("member2", memberConn)
+
+	_, createdBody := callRoute(t, s, hostTok, "/sessions/create", map[string]any{"type": "game"})
+	sid := createdBody["session"].(map[string]any)["id"].(string)
+	callRoute(t, s, hostTok, "/sessions/send-invite", map[string]any{"sessionId": sid, "inviteeId": "member2"})
+	callRoute(t, s, memberTok, "/sessions/accept-invite", map[string]any{"sessionId": sid})
+	hostOut.Reset()
+	memberOut.Reset()
+
+	// Non-member cannot broadcast to a sessionId.
+	st, _ := callRoute(t, s, outsiderTok, "/messaging/send", map[string]any{
+		"message":         "spam",
+		"messageSystemId": "XPSM",
+		"messageType":     1,
+		"to":              map[string]any{"sessionId": sid},
+	})
+	if st != 403 {
+		t.Fatalf("outsider session relay status = %d, want 403", st)
+	}
+	if len(frames(t, hostOut)) != 0 || len(frames(t, memberOut)) != 0 {
+		t.Fatal("outsider relay delivered frames to session members")
+	}
+
+	// Member can broadcast to a sessionId with a game system ID.
+	st, _ = callRoute(t, s, memberTok, "/messaging/send", map[string]any{
+		"message":         "hello",
+		"messageSystemId": "XPSM",
+		"messageType":     1,
+		"to":              map[string]any{"sessionId": sid},
+	})
+	if st != 200 {
+		t.Fatalf("member session relay status = %d, want 200", st)
+	}
+	if len(frames(t, hostOut)) != 1 {
+		t.Fatalf("host received %d frames, want 1", len(frames(t, hostOut)))
+	}
+	hostOut.Reset()
+
+	// Spoofed SESN frames are rejected even from a session member or via direct globalPlayerId.
+	for _, sysID := range []string{"SESN", "sesn"} {
+		st, _ = callRoute(t, s, memberTok, "/messaging/send", map[string]any{
+			"message":         map[string]any{"sessionId": sid},
+			"messageSystemId": sysID,
+			"messageType":     msgSessionClosed,
+			"to":              map[string]any{"globalPlayerId": "host1"},
+		})
+		if st != 403 {
+			t.Fatalf("spoofed %q relay status = %d, want 403", sysID, st)
+		}
+	}
+	if len(frames(t, hostOut)) != 0 {
+		t.Fatal("spoofed SESN frame was relayed to host")
+	}
+}
+
+func TestInviteAcceptRequiresInviteAndWithdrawRequiresAuthorization(t *testing.T) {
+	s := &server{}
+	hostTok := "t17-host1-x"
+	memberTok := "t17-member2-y"
+	intruderTok := "t17-intruder4-w"
+
+	_, createdBody := callRoute(t, s, hostTok, "/sessions/create", map[string]any{"type": "game"})
+	sid := createdBody["session"].(map[string]any)["id"].(string)
+
+	// Uninvited player cannot accept-invite to join a session.
+	if st, _ := callRoute(t, s, intruderTok, "/sessions/accept-invite", map[string]any{"sessionId": sid}); st != 403 {
+		t.Fatalf("uninvited accept-invite status = %d, want 403", st)
+	}
+	if got := s.sessions.get(sid); len(got.Players) != 1 {
+		t.Fatalf("uninvited player joined session: %+v", got.Players)
+	}
+
+	// Host invites member2, who joins and then invites guest3.
+	callRoute(t, s, hostTok, "/sessions/send-invite", map[string]any{"sessionId": sid, "inviteeId": "member2"})
+	if st, _ := callRoute(t, s, memberTok, "/sessions/accept-invite", map[string]any{"sessionId": sid}); st != 200 {
+		t.Fatalf("member2 accept-invite status = %d, want 200", st)
+	}
+	callRoute(t, s, memberTok, "/sessions/send-invite", map[string]any{"sessionId": sid, "inviteeId": "guest3"})
+
+	// Unrelated intruder cannot withdraw member2's invite to guest3.
+	if st, _ := callRoute(t, s, intruderTok, "/sessions/withdraw-invite", map[string]any{"sessionId": sid, "inviteeId": "guest3"}); st != 403 {
+		t.Fatalf("intruder withdraw-invite status = %d, want 403", st)
+	}
+	if len(s.sessions.invitesFor("guest3")) != 1 {
+		t.Fatal("intruder removed guest3's invite")
+	}
+
+	// Session owner can withdraw an invite issued by a member.
+	if st, _ := callRoute(t, s, hostTok, "/sessions/withdraw-invite", map[string]any{"sessionId": sid, "inviteeId": "guest3"}); st != 200 {
+		t.Fatalf("owner withdraw-invite status = %d, want 200", st)
+	}
+	if len(s.sessions.invitesFor("guest3")) != 0 {
+		t.Fatal("owner withdraw did not remove invite")
+	}
+
+	// Inviter can also withdraw their own invite.
+	callRoute(t, s, memberTok, "/sessions/send-invite", map[string]any{"sessionId": sid, "inviteeId": "guest3"})
+	if st, _ := callRoute(t, s, memberTok, "/sessions/withdraw-invite", map[string]any{"sessionId": sid, "inviteeId": "guest3"}); st != 200 {
+		t.Fatalf("inviter withdraw-invite status = %d, want 200", st)
+	}
+	if len(s.sessions.invitesFor("guest3")) != 0 {
+		t.Fatal("inviter withdraw did not remove invite")
 	}
 }

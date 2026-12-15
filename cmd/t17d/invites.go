@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"net/http"
 
 	"openpak/t17/redact"
 )
@@ -71,18 +72,23 @@ func (c *client) sendInvite(in map[string]any) map[string]any {
 	return map[string]any{"sessionId": s.ID, "invitee": invitee, "type": s.Type}
 }
 
-func (c *client) acceptInvite(in map[string]any) map[string]any {
+func (c *client) acceptInvite(in map[string]any) (int, map[string]any) {
 	sessionID, _ := in["sessionId"].(string)
 	me := c.playerID()
 	rec, had := c.s.sessions.takeInvite(me, sessionID)
+	if !had {
+		log.Printf("[t17] accept-invite: %s has no invite for %s", redact.Tag(me), redact.Tag(sessionID))
+
+		return http.StatusForbidden, map[string]any{}
+	}
 	if sessionID == "" {
 		sessionID = rec.SessionID
 	}
 	s, existing := c.s.sessions.join(sessionID, me)
 	if s == nil {
-		log.Printf("[t17] accept-invite: %s has no session %s (invite found: %v)", redact.Tag(me), redact.Tag(sessionID), had)
+		log.Printf("[t17] accept-invite: %s has no session %s", redact.Tag(me), redact.Tag(sessionID))
 
-		return map[string]any{}
+		return http.StatusNotFound, map[string]any{}
 	}
 
 	joined := c.playerOf(me)
@@ -94,33 +100,36 @@ func (c *client) acceptInvite(in map[string]any) map[string]any {
 		})
 	}
 
-	return map[string]any{"session": c.wire(s)}
+	return http.StatusOK, map[string]any{"session": c.wire(s)}
 }
 
-func (c *client) updateSession(in map[string]any) map[string]any {
+func (c *client) updateSession(in map[string]any) (int, map[string]any) {
 	sessionID, _ := in["sessionId"].(string)
-	s := c.s.sessions.get(sessionID)
-	if s == nil {
-		return map[string]any{}
-	}
-	if chunk, ok := in["chunk"]; ok {
-		s.Chunk = chunk
-	}
-	if n, ok := in["maxPlayers"].(float64); ok && n >= 1 {
-		s.MaxPlayers = int(n)
-	}
-	if v, ok := in["membersCanInviteOthers"].(bool); ok {
-		s.CanInvite = v
-	}
-	if v, ok := in["closedToNewPlayers"].(bool); ok {
-		s.Closed = v
-	}
-	if v, ok := in["supportedPlatforms"]; ok {
-		s.Platforms = v
-	}
-	c.s.sessions.put(s)
-
 	me := c.playerID()
+	s, status := c.s.sessions.updateOwned(sessionID, me, func(s *session) {
+		if chunk, ok := in["chunk"]; ok {
+			s.Chunk = chunk
+		}
+		if n, ok := in["maxPlayers"].(float64); ok && n >= 1 {
+			s.MaxPlayers = int(n)
+		}
+		if v, ok := in["membersCanInviteOthers"].(bool); ok {
+			s.CanInvite = v
+		}
+		if v, ok := in["closedToNewPlayers"].(bool); ok {
+			s.Closed = v
+		}
+		if v, ok := in["supportedPlatforms"]; ok {
+			s.Platforms = v
+		}
+	})
+	if status != http.StatusOK {
+		if status == http.StatusForbidden {
+			log.Printf("[t17] update-session: %s is not owner of %s", redact.Tag(me), redact.Tag(sessionID))
+		}
+		return status, map[string]any{}
+	}
+
 	c.s.pushAll(s.Players, me, me, msgSessionUpdated, map[string]any{
 		"sessionId":              s.ID,
 		"chunk":                  s.Chunk,
@@ -130,7 +139,7 @@ func (c *client) updateSession(in map[string]any) map[string]any {
 		"supportedPlatforms":     s.Platforms,
 	})
 
-	return c.wire(s)
+	return http.StatusOK, map[string]any{"session": c.wire(s)}
 }
 
 func (c *client) leaveSession(in map[string]any) map[string]any {
@@ -149,19 +158,19 @@ func (c *client) leaveSession(in map[string]any) map[string]any {
 	return map[string]any{}
 }
 
-func (c *client) closeSession(in map[string]any) map[string]any {
+func (c *client) closeSession(in map[string]any) (int, map[string]any) {
 	sessionID, _ := in["sessionId"].(string)
 	me := c.playerID()
-	s := c.s.sessions.get(sessionID)
-	if s == nil {
-		return map[string]any{}
+	players, status := c.s.sessions.closeOwned(sessionID, me)
+	if status != http.StatusOK {
+		if status == http.StatusForbidden {
+			log.Printf("[t17] close-session: %s is not owner of %s", redact.Tag(me), redact.Tag(sessionID))
+		}
+		return status, map[string]any{}
 	}
-	c.s.pushAll(s.Players, me, me, msgSessionClosed, map[string]any{"sessionId": s.ID})
-	for _, p := range append([]string(nil), s.Players...) {
-		c.s.sessions.leave(s.ID, p)
-	}
+	c.s.pushAll(players, me, me, msgSessionClosed, map[string]any{"sessionId": sessionID})
 
-	return map[string]any{}
+	return http.StatusOK, map[string]any{}
 }
 
 func (c *client) rejectInvite(in map[string]any) map[string]any {
@@ -177,18 +186,23 @@ func (c *client) rejectInvite(in map[string]any) map[string]any {
 	return map[string]any{}
 }
 
-func (c *client) withdrawInvite(in map[string]any) map[string]any {
+func (c *client) withdrawInvite(in map[string]any) (int, map[string]any) {
 	sessionID, _ := in["sessionId"].(string)
 	invitee, _ := in["inviteeId"].(string)
 	if invitee == "" {
 		invitee, _ = in["invitee"].(string)
 	}
 	me := c.playerID()
-	if _, ok := c.s.sessions.takeInvite(invitee, sessionID); ok {
-		c.s.push(invitee, me, msgInviteWithdrawn, map[string]any{
-			"sessionId": sessionID, "inviter": c.playerOf(me), "invitee": invitee,
-		})
+	rec, status := c.s.sessions.takeInviteAuthorized(invitee, sessionID, me)
+	if status != http.StatusOK {
+		if status == http.StatusForbidden {
+			log.Printf("[t17] withdraw-invite: %s not allowed to withdraw invite for %s on %s", redact.Tag(me), redact.Tag(invitee), redact.Tag(sessionID))
+		}
+		return status, map[string]any{}
 	}
+	c.s.push(invitee, me, msgInviteWithdrawn, map[string]any{
+		"sessionId": rec.SessionID, "inviter": c.playerOf(me), "invitee": invitee,
+	})
 
-	return map[string]any{}
+	return http.StatusOK, map[string]any{}
 }
